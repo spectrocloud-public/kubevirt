@@ -1,0 +1,108 @@
+name: Build GB200 virt-launcher
+
+# Builds the AIE-based virt-launcher and virt-handler for amd64 and aarch64,
+# pushes the multi-arch manifests to the Palette KubeVirt image path, then
+# republishes them under the GB200-specific image names:
+#
+#   us-docker.pkg.dev/palette-images/palette/kubevirt/virt-launcher-GB200:<tag>
+#   us-docker.pkg.dev/palette-images/palette/kubevirt/virt-handler-GB200:<tag>
+#
+# Required repository secret:
+#   GAR_JSON_KEY - service account JSON with Artifact Registry Writer on the
+#                  palette-images project (the `palette` repository).
+#
+# If the secret is absent the job records a skip and exits green; the build
+# and push steps run only after the secret is configured. The workflow runs on
+# pushes to the PR branch and can be run on demand once it is on the default
+# branch.
+#
+# The build uses `make bazel-push-images`. The dockerized builder mounts
+# ~/.docker/config.json into the container, so the `docker login` below is what
+# authenticates the push from inside the builder.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag, aligned with the upstream KubeVirt release
+        required: true
+        default: v1.9.1
+  push:
+    branches:
+      - pvm-1393-aie-exact-image
+      - release-1.9-aie-nv
+    paths:
+      - ".github/workflows/build-gb200-launcher.yml"
+      - "cmd/virt-launcher/**"
+      - "pkg/virt-launcher/virtwrap/**"
+      - "pkg/virt-handler/non-root.go"
+      - "rpm/**"
+      - "WORKSPACE"
+
+permissions:
+  contents: read
+
+env:
+  DOCKER_PREFIX: us-docker.pkg.dev/palette-images/palette/kubevirt
+  BUILD_ARCH: amd64,crossbuild-aarch64
+  PUSH_TARGETS: virt-launcher virt-handler
+  KUBEVIRT_CENTOS_STREAM_VERSION: "10"
+  KUBEVIRT_CS10_BUILDER_VERSION: 2602251001-25ce1ccb15
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check GAR secret
+        id: secret
+        env:
+          GAR_JSON_KEY: ${{ secrets.GAR_JSON_KEY }}
+        run: |
+          if [ -z "$GAR_JSON_KEY" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "GAR_JSON_KEY is not set; skipping build and push."
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space
+        if: steps.secret.outputs.present == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+
+      - name: Log in to Artifact Registry
+        if: steps.secret.outputs.present == 'true'
+        env:
+          GAR_JSON_KEY: ${{ secrets.GAR_JSON_KEY }}
+        run: printf '%s' "$GAR_JSON_KEY" | docker login -u _json_key --password-stdin https://us-docker.pkg.dev
+
+      - uses: actions/setup-go@v5
+        if: steps.secret.outputs.present == 'true'
+        with:
+          go-version: "1.24.x"
+
+      - name: Install skopeo and crane
+        if: steps.secret.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.3
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build and push multi-arch images
+        if: steps.secret.outputs.present == 'true'
+        env:
+          DOCKER_TAG: ${{ inputs.tag || 'v1.9.1' }}
+        run: make bazel-push-images
+
+      - name: Publish GB200 image names
+        if: steps.secret.outputs.present == 'true'
+        env:
+          DOCKER_TAG: ${{ inputs.tag || 'v1.9.1' }}
+        run: |
+          crane copy "$DOCKER_PREFIX/virt-launcher:$DOCKER_TAG" "$DOCKER_PREFIX/virt-launcher-GB200:$DOCKER_TAG"
+          crane copy "$DOCKER_PREFIX/virt-handler:$DOCKER_TAG" "$DOCKER_PREFIX/virt-handler-GB200:$DOCKER_TAG"
